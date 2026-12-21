@@ -1,0 +1,144 @@
+#!/bin/bash
+set -e
+export DEBIAN_FRONTEND=noninteractive
+export HOME=/root
+apt-get update && apt-get install -y curl python3 frr
+
+NODE_INDEX=${node_index}
+NODE_NAME="${node_name}"
+LOCAL_IP="${local_ip}"
+NODE1_IP="${node1_ip}"
+
+sleep $NODE_INDEX
+
+# 1. Spinifex binaries installation
+INSTALL_URL=install.mulgadc.com
+curl -fsSL https://$INSTALL_URL | bash
+
+# 2. OVN RAFT + NAT Uplink configuration
+if [ "$NODE_INDEX" -eq 1 ]; then
+  /usr/local/share/spinifex/setup-ovn.sh \
+    --management \
+    --nat-uplink \
+    --db-cluster-local-addr="$LOCAL_IP" \
+    --recreate-db \
+    --encap-ip="$LOCAL_IP"
+
+  spx admin init --force \
+    --node "$NODE_NAME" \
+    --nodes ${node_count} \
+    --bind "$LOCAL_IP" \
+    --cluster-bind "$LOCAL_IP" \
+    --cluster-routes "${nats_routes}" \
+    --predastore-nodes "${predastore_nodes}" \
+    --port 4432 \
+    --external-mode=nat \
+    --external-pool=100.127.0.10-100.127.0.250 \
+    --external-prefix-len=24 \
+    --gateway-ip=100.127.0.2 \
+    --external-gateway=100.127.0.1 > /var/log/spx-init.log 2>&1 &
+  INIT_PID=$!
+
+  mkdir -p /tmp/spx-token
+  while ! grep -qE '[a-zA-Z0-9_-]{20,}' /var/log/spx-init.log; do
+    sleep 2
+  done
+  TOKEN=$(grep -oE 'token[= ]+[a-zA-Z0-9._-]+' /var/log/spx-init.log | awk -F'[= ]+' '{print $NF}' | head -n1)
+  if [ -z "$TOKEN" ]; then
+    TOKEN=$(grep -oE '[a-zA-Z0-9]{32,}' /var/log/spx-init.log | head -n1)
+  fi
+  echo "$TOKEN" > /tmp/spx-token/token.txt
+
+  python3 -m http.server 8999 --bind "$LOCAL_IP" --directory /tmp/spx-token &
+  HTTP_PID=$!
+
+  wait $INIT_PID
+  kill $HTTP_PID || true
+  rm -rf /tmp/spx-token
+
+  systemctl enable --now spinifex.target
+
+  sleep 5
+  export AWS_PROFILE=spinifex AWS_PAGER=""
+  ARCH=$(uname -m | sed 's/aarch64/arm64/')
+  SUFFIX=""
+  [ "$ARCH" = "arm64" ] && SUFFIX="-arm64"
+  spx admin images import --name "ubuntu-26.04-$ARCH"
+  for img in spinifex-rds-postgres spinifex-rds-mariadb spinifex-ecs-node spinifex-eks-node; do
+    spx admin images import --name "$img$SUFFIX"
+  done
+
+else
+  until curl -sf "http://$NODE1_IP:8999/token.txt" >/dev/null 2>&1; do
+    sleep 5
+  done
+
+  /usr/local/share/spinifex/setup-ovn.sh \
+    --management \
+    --nat-uplink \
+    --db-cluster-local-addr="$LOCAL_IP" \
+    --db-cluster-remote-addr="$NODE1_IP" \
+    --recreate-db \
+    --encap-ip="$LOCAL_IP"
+
+  TOKEN=$(curl -sf "http://$NODE1_IP:8999/token.txt" | tr -d '[:space:]')
+
+  spx admin join --force \
+    --node "$NODE_NAME" \
+    --bind "$LOCAL_IP" \
+    --cluster-bind "$LOCAL_IP" \
+    --host "$NODE1_IP:4432" \
+    --token "$TOKEN"
+
+  systemctl enable --now spinifex.target
+fi
+
+# 3. BGP configuration (FRRouting) to automatically advertise local EIPs (100.127.0.x/32) to the bastion
+sed -i 's/bgpd=no/bgpd=yes/' /etc/frr/daemons
+cat << EOF > /etc/frr/frr.conf
+ip prefix-list EIP-OUT seq 5 permit 100.127.0.0/24 ge 32 le 32
+!
+router bgp 65000
+ bgp router-id $LOCAL_IP
+ no bgp ebgp-requires-policy
+ neighbor 192.168.100.10 remote-as 65000
+ address-family ipv4 unicast
+  redistribute kernel
+  neighbor 192.168.100.10 prefix-list EIP-OUT out
+ exit-address-family
+EOF
+systemctl restart frr
+
+# Lightweight daemon: syncs active ARP neighbors from spx-nat-host as /32 kernel routes for BGP
+cat << 'SYNC' > /usr/local/bin/eip-to-kernel.sh
+#!/usr/bin/env bash
+while true; do
+  ACTIVE=$(ip -4 neigh show dev spx-nat-host 2>/dev/null | awk '/100\.127\.0\./ && !/FAILED/ {print $1}')
+  for ip in $ACTIVE; do
+    [[ "$ip" != "100.127.0.1" ]] && ip route replace "$ip/32" dev spx-nat-host proto 42
+  done
+  for route_ip in $(ip -4 route show proto 42 | awk '{print $1}' | cut -d/ -f1); do
+    if ! grep -qw "$route_ip" <<< "$ACTIVE"; then
+      ip route del "$route_ip/32" proto 42 2>/dev/null || true
+    fi
+  done
+  sleep 3
+done
+SYNC
+chmod +x /usr/local/bin/eip-to-kernel.sh
+
+cat << 'SVC' > /etc/systemd/system/eip-to-kernel.service
+[Unit]
+Description=Expose local OVN EIPs in the routing table for FRR BGP
+After=frr.service spinifex.target
+
+[Service]
+ExecStart=/usr/local/bin/eip-to-kernel.sh
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+SVC
+systemctl daemon-reload
+systemctl enable --now eip-to-kernel.service
+
